@@ -20,11 +20,19 @@ returned alongside the embeddings as "minimax_token_tags".
 """
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
 import comfy.sd1_clip
 from .qwen3vl import Qwen3VL, Qwen3VLSDTokenizer
+
+MINIMAX_DEBUG = os.environ.get("MINIMAX_DEBUG") == "1"
+
+
+def _dbg(*args):
+    if MINIMAX_DEBUG:
+        print("[MINIMAX-DEBUG]", *args, flush=True)
 
 VISION_START = 151652
 VISION_END = 151653
@@ -113,6 +121,13 @@ class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
             extra = out[2] if len(out) > 2 and isinstance(out[2], dict) else {}
             extra["minimax_token_tags"] = tags
             out = (out[0], out[1], extra)
+        if MINIMAX_DEBUG:
+            hs = out[0]
+            tag = getattr(self.transformer, "last_token_tags", None)
+            if hs is not None:
+                t0, t1 = (int((tag == 0).sum()), int((tag == 1).sum())) if tag is not None else (-1, -1)
+                _dbg(f"[clip] Qwen3-VL layer-50 hidden states: {tuple(hs.shape)} (dtype={hs.dtype}), "
+                     f"token tags: video(0)={t0}, text(1)={t1}")
         return out
 
 
@@ -183,6 +198,14 @@ class MiniMaxH3Tokenizer(comfy.sd1_clip.SD1Tokenizer):
             entries.append((151643, 1.0))
         if return_word_ids:
             entries = [t + (0,) for t in entries]
+        if MINIMAX_DEBUG:
+            n_text = sum(1 for e in entries if isinstance(e[0], int) and e[0] not in (VISION_START, VISION_END))
+            n_vis = sum(1 for e in entries if not isinstance(e[0], int))
+            _dbg(f"[clip] tokenize presentation: {len(entries)} entries = "
+                 f"{n_text} text ids + {n_vis} vision blocks, "
+                 f"prompt text = {text[:40]!r}...({len(self._text_ids(text))} ids)")
+            if images:
+                _dbg(f"[clip]   {len(images)} i2v image(s): first img {tuple(images[0].shape)}")
         return {"qwen3vl_32b": [entries]}
 
     def untokenize(self, token_weight_pair):

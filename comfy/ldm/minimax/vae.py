@@ -1,6 +1,7 @@
 # MiniMax H3 video VAE: 3D causal CNN encoder + ViT3D decoder.
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -675,6 +676,10 @@ class MiniMaxH3VideoVAE(nn.Module):
             x = x.unsqueeze(2)
         if device is None:
             device = x.device
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [vae-enc] pixels in: {tuple(x.shape)} ({x.dtype}) "
+                  f"-> expect latent [B, 24, ~T/4, H/16, W/16] = [1, 24, {max(1, round(x.shape[2] / 4))}, "
+                  f"{x.shape[3] // 16}, {x.shape[4] // 16}]", flush=True)
 
         if x.shape[2] == 1:
             moments = self._adaptive_encode(self._normalize_pixels(x.to(device)))
@@ -686,7 +691,13 @@ class MiniMaxH3VideoVAE(nn.Module):
 
         latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(mean)
         latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(mean)
-        return (mean - latents_mean) / latents_std
+        z = (mean - latents_mean) / latents_std
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [vae-enc] moments: {tuple(moments.shape)} -> normalized latent z: {tuple(z.shape)}; "
+                  f"latents_mean range [{self.latents_mean.min().item():.2f}, {self.latents_mean.max().item():.2f}], "
+                  f"latents_std range [{self.latents_std.min().item():.2f}, {self.latents_std.max().item():.2f}] "
+                  f"(24ch per-channel whitening)", flush=True)
+        return z
 
     def encode_tiled(self, x, **kwargs):
         # tiling is always on internally with the reference's semantic tile sizes, ignore tiling fallbacks
@@ -700,6 +711,11 @@ class MiniMaxH3VideoVAE(nn.Module):
         latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(z)
         latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(z)
         z = z * latents_std + latents_mean
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            plan = self.decode_output_shape(z.shape)
+            print(f"[MINIMAX-DEBUG] [vae-dec] latent in: {tuple(z.shape)} -> pixel plan {tuple(plan)} "
+                  f"(spatial x16, temporal x4, chunked io: clip_length={self.clip_length}, token_drop={self.token_drop})",
+                  flush=True)
 
         if z.shape[2] == 1:
             dec = self._finalize_pixels(self._adaptive_decode(z)[:, :, -1:, :, :])
@@ -707,4 +723,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                 return dec
             output_buffer.copy_(dec)
             return output_buffer
-        return self.decode_temporal(z, output_buffer)
+        out = self.decode_temporal(z, output_buffer)
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [vae-dec] decoded frames: {tuple(out.shape)} (float32 pixels in [0,1])", flush=True)
+        return out

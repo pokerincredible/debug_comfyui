@@ -2122,7 +2122,10 @@ class MiniMaxH3(BaseModel):
         """Scale the sampler carries the audio stream at, 1.0 when not sampling the packed latent."""
         if self.latent_shapes is None or len(self.latent_shapes) < 2:
             return 1.0
-        return self.model_sampling.audio_scale
+        scale = self.model_sampling.audio_scale
+        comfy.ldm.minimax.model._dbg(f"[base] audio_scale = shift_video/shift_audio = "
+                                     f"{self.model_sampling.shift}/{self.model_sampling.audio_shift} = {scale}")
+        return scale
 
     def _scale_audio_slice(self, latent, scale):
         # the sampler carries the audio stream scaled onto the video schedule
@@ -2154,6 +2157,9 @@ class MiniMaxH3(BaseModel):
         latent_shapes = kwargs.get("latent_shapes", None)
         if latent_shapes is not None:
             out['latent_shapes'] = comfy.conds.CONDConstant(latent_shapes)
+        comfy.ldm.minimax.model._dbg(f"[base] extra_conds: latent_shapes={[tuple(s) for s in (latent_shapes or [])]}, "
+                                     f"cross_attn={None if cross_attn is None else tuple(cross_attn.shape)} "
+                                     f"(preprocessed by condition_proj + token_refiner)")
 
         # Everything H3-specific rides in one dict so _apply_model's dtype cast
         # (which would flatten fp32 cond latents and long tags to bf16) skips it.
@@ -2185,6 +2191,14 @@ class MiniMaxH3(BaseModel):
                 cross_attn.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2,
                 latent_shapes[1][-1], keyframes=payload.get("keyframes"),
                 refs=payload.get("refs"), frame_count=payload.get("frame_count"))
+            comfy.ldm.minimax.model._dbg(f"[base] payload: seed={payload['seed']}, audio_scale={payload['audio_scale']}, "
+                                         f"keyframes={len(payload.get('keyframes') or [])}, refs={len(payload.get('refs') or [])}, "
+                                         f"cond_video_latents={len(payload.get('cond_video_latents') or [])}, "
+                                         f"cond_audio_latents={len(payload.get('cond_audio_latents') or [])}, "
+                                         f"visual_cond_noise_aug={payload.get('visual_cond_noise_aug', 'default')}")
+            comfy.ldm.minimax.model._dbg(f"[base] PackedLayout built once per run: text_len={cross_attn.shape[1]}, "
+                                         f"latent_t={vs[2]}, latent_h={vs[3]}->{(vs[3] + 1) // 2 * 2}, "
+                                         f"latent_w={vs[4]}->{(vs[4] + 1) // 2 * 2}, audio_t={latent_shapes[1][-1]}")
         out['minimax_payload'] = comfy.conds.CONDConstant(payload)
         return out
 

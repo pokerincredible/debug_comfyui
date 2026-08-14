@@ -10,9 +10,17 @@ audio stream's shifted schedule internally).
 """
 
 import math
+import os
 
 import torch
 import torchaudio
+
+MINIMAX_DEBUG = os.environ.get("MINIMAX_DEBUG") == "1"
+
+
+def _dbg(*args):
+    if MINIMAX_DEBUG:
+        print("[MINIMAX-DEBUG]", *args, flush=True)
 
 import nodes
 import comfy.model_management
@@ -73,6 +81,10 @@ def _empty_av_latent(width, height, length, batch_size=1):
                         device=comfy.model_management.intermediate_device())
     audio = torch.zeros([batch_size, 32, 2, audio_t],
                         device=comfy.model_management.intermediate_device())
+    _dbg(f"[node] _empty_av_latent: canvas={width}x{height} length={length} -> "
+         f"frame_count={frame_count}, video_latent_t={latent_t}, audio_latent_t={audio_t}")
+    _dbg(f"[node]   video latent shape={tuple(video.shape)} (24ch, 16x spatial / 4x temporal vs pixels)")
+    _dbg(f"[node]   audio latent shape={tuple(audio.shape)} (32ch x 2 stereo ch, {audio_t} frames @ 40Hz = {audio_t / AUDIO_LATENT_FPS:.3f}s)")
     return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}, frame_count
 
 
@@ -132,6 +144,8 @@ class MiniMaxH3ImageToVideo(io.ComfyNode):
             img = _resize(first_frame[:1], width, height, "disabled")
             images.append(img)
             keyframes.append({"resolved_frame_index": 0, "image": img})
+            _dbg(f"[i2v] first_frame: input {tuple(first_frame.shape)} -> resized(stretch) {tuple(img.shape)}, "
+                 f"keyframe anchor resolved_frame_index=0")
         if last_frame is not None:
             # follower: aspect-preserving cover-crop
             img = _resize(last_frame[:1], width, height, "center")
@@ -144,10 +158,13 @@ class MiniMaxH3ImageToVideo(io.ComfyNode):
         if keyframes:
             for kf in keyframes:
                 kf["latent"] = vae.encode(kf.pop("image"))
+                _dbg(f"[i2v] keyframe encoded to latent {tuple(kf['latent'].shape)} (raw tensor from comfy VAE.encode)")
             cond = node_helpers.conditioning_set_values(cond, {
                 "minimax_keyframes": keyframes,
                 "minimax_frame_count": frame_count,
             })
+            _dbg(f"[i2v] conditioning extra keys: minimax_keyframes + minimax_frame_count={frame_count}")
+        _dbg(f"[i2v] cond out: {[(tuple(c[0].shape), sorted(c[1].keys())) for c in cond]}")
         return io.NodeOutput(cond, latent)
 
 
@@ -202,6 +219,8 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
         waveform = audio["waveform"]  # [B, C, L]
         sr = audio["sample_rate"]
         vae_sr = getattr(audio_vae, "audio_sample_rate", 32000)
+        _dbg(f"[r2v] ref audio in: waveform {tuple(waveform.shape)} @ {sr}Hz -> resample to {vae_sr}Hz"
+             if sr != vae_sr else f"[r2v] ref audio in: waveform {tuple(waveform.shape)} @ {sr}Hz (already {vae_sr})")
         if sr != vae_sr:
             waveform = torchaudio.functional.resample(waveform, sr, vae_sr)
         z = audio_vae.encode(waveform[:1].movedim(1, -1))  # [1, 32, 2, T]
@@ -242,6 +261,8 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
             if vw * vh < cw * ch:
                 cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
                 ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            _dbg(f"[r2v] {name}: input {vw}x{vh} x {video_frames.shape[0]} frames, "
+                 f"soundtrack={'yes' if soundtrack is not None else 'no'} -> canvas {cw}x{ch}")
             frames = _resize(video_frames, cw, ch, "disabled")
             if frames.shape[0] > frame_count:
                 frames = frames[:frame_count]
@@ -251,17 +272,22 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
             while n % 17 != 5:
                 n -= 1
             frames = frames[:n]
+            _dbg(f"[r2v] {name}: frames -> {n} (17k+5 grid), qwen sees {len(list(range(0, n, FPS // 2)))} frames @ 2fps")
             z = vae.encode(frames)
             audio_latent, ref_audio_t = (None, 0)
             if soundtrack is not None:
                 audio_latent, ref_audio_t = cls._encode_ref_audio(audio_vae, soundtrack)
                 # the soundtrack gets its own <Audio j> label, emitted before <Video k>
                 ref_items.append({"type": "audio"})
+                _dbg(f"[r2v] {name}: soundtrack encoded -> audio_latent {tuple(audio_latent.shape)}, ref_audio_t={ref_audio_t}")
             # Qwen sees the video at 2 fps with timestamps
             sample_idx = list(range(0, frames.shape[0], FPS // 2))
             qwen_frames = frames[sample_idx]
             ref_items.append({"type": "video", "data": qwen_frames,
                               "timestamps": [i / 2.0 for i in range(len(sample_idx))]})
+            _dbg(f"[r2v] {name}: ref_block kind={'video_audio' if ref_audio_t else 'video'}, "
+                 f"latent z={tuple(z.shape)} (latent_t={z.shape[2]}), ref_audio_t={ref_audio_t}, "
+                 f"qwen 2fps timestamps={[i / 2.0 for i in range(len(sample_idx))]}")
             ref_blocks.append({"kind": "video_audio" if ref_audio_t else "video",
                                "latent_t": z.shape[2], "latent_h": ch // 16, "latent_w": cw // 16,
                                "ref_audio_t": ref_audio_t, "latent": z, "audio_latent": audio_latent})
@@ -272,7 +298,9 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
             audio_latent, ref_audio_t = cls._encode_ref_audio(audio_vae, audio)
             ref_items.append({"type": "audio"})
             ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
+            _dbg(f"[r2v] standalone ref_audio: latent {tuple(audio_latent.shape)}, ref_audio_t={ref_audio_t}")
 
+        _dbg(f"[r2v] ref_items order: {[i['type'] for i in ref_items]}, ref_blocks: {[b['kind'] for b in ref_blocks]}")
         tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
         cond = clip.encode_from_tokens_scheduled(tokens)
         if ref_blocks:

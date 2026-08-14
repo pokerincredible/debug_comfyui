@@ -1,4 +1,5 @@
 import math
+import os
 import comfy.samplers
 import comfy.sampler_helpers
 import comfy.patcher_extension
@@ -39,6 +40,13 @@ class BasicScheduler(io.ComfyNode):
 
         sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), scheduler, total_steps).cpu()
         sigmas = sigmas[-(steps + 1):]
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            ms = model.get_model_object("model_sampling")
+            print(f"[MINIMAX-DEBUG] [sched] '{scheduler}' steps={steps} denoise={denoise} -> "
+                  f"sigmas={[round(float(s), 4) for s in sigmas.tolist()]} "
+                  f"(model_sampling: shift={getattr(ms, 'shift', None)}, "
+                  f"audio_shift={getattr(ms, 'audio_shift', None)}, noise_scale={getattr(ms, 'noise_scale', None)})",
+                  flush=True)
         return io.NodeOutput(sigmas)
 
     get_sigmas = execute
@@ -1043,6 +1051,15 @@ class SamplerCustomAdvanced(io.ComfyNode):
         latent = latent.copy()
         latent_image = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent_image, latent.get("downscale_ratio_spacial", None), latent.get("downscale_ratio_temporal", None))
         latent["samples"] = latent_image
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            streams = latent_image.unbind() if latent_image.is_nested else [latent_image]
+            sf = getattr(sampler, "sampler_function", None)
+            print(f"[MINIMAX-DEBUG] [sampler-node] sampler={getattr(sf, '__name__', type(sampler).__name__)} "
+                  f"(eta={getattr(sampler, 'extra_options', {}) and sampler.extra_options}), "
+                  f"guider={type(guider).__name__} (cfg={getattr(guider, 'cfg', 1.0)}), "
+                  f"sigmas={[round(float(s), 4) for s in sigmas.tolist()]} ({len(sigmas) - 1} steps), "
+                  f"seed={noise.seed}, nested streams={len(streams)}: "
+                  f"{[tuple(s.shape) for s in streams]}", flush=True)
 
         noise_mask = None
         if "noise_mask" in latent:

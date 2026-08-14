@@ -9,6 +9,7 @@
 #   Alias-free ops:   junjun3518/alias-free-torch (Apache-2.0), julius (MIT)
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -416,13 +417,21 @@ class MiniMaxH3AudioVAE(nn.Module):
     def decode(self, z):
         """Decode normalized latents [B, 32, 2, T] to stereo waveforms [B, 2, L] at 32 kHz."""
         b, c, s, t = z.shape
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [avae-dec] latent in: {tuple(z.shape)} (32ch x 2 stereo x {t} frames @ 40Hz) "
+                  f"-> expect stereo waveform [B, 2, {t * self.samples_per_latent}] @ {self.sample_rate} Hz = {t / self.latents_per_second:.3f}s",
+                  flush=True)
         z = z.permute(0, 2, 1, 3).reshape(b * s, c, t)
         mean = self.latents_mean.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         std = self.latents_std.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         z = z * std + mean
         x = self.dec_in_proj(z)
         x = self.decoder(x)  # [b * s, 1, L], already clamped to [-1, 1]
-        return x.reshape(b, s, -1)
+        out = x.reshape(b, s, -1)
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [avae-dec] waveform out: {tuple(out.shape)} ({out.dtype}) "
+                  f"-> {out.shape[-1] / self.sample_rate:.3f}s stereo", flush=True)
+        return out
 
     def encode(self, waveform):
         """Encode stereo waveforms [B, 2, L] at 32 kHz (in [-1, 1]) to normalized latents [B, 32, 2, T].
@@ -431,6 +440,9 @@ class MiniMaxH3AudioVAE(nn.Module):
         posterior mean is used directly (no sampling).
         """
         b, s, length = waveform.shape
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [avae-enc] waveform in: {tuple(waveform.shape)} ({length / self.sample_rate:.3f}s) "
+                  f"-> expect latent [B, 32, 2, ceil(L/800)={math.ceil(length / self.hop_length)}]", flush=True)
         right_pad = math.ceil(length / self.hop_length) * self.hop_length - length
         waveform = F.pad(waveform, (0, right_pad))
         x = waveform.reshape(b * s, 1, -1)
@@ -440,4 +452,6 @@ class MiniMaxH3AudioVAE(nn.Module):
         mean = self.latents_mean.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         std = self.latents_std.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         z = (z - mean) / std
+        if os.environ.get("MINIMAX_DEBUG") == "1":
+            print(f"[MINIMAX-DEBUG] [avae-enc] latent out: {tuple(z.shape)} (右零填充 {right_pad} 采样点, 后验均值, 不采样)", flush=True)
         return z.reshape(b, s, z.shape[1], z.shape[2]).permute(0, 2, 1, 3)

@@ -15,6 +15,7 @@ velocity back, so _forward only ever sees the stream's own latent.
 """
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -26,6 +27,13 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+
+MINIMAX_DEBUG = os.environ.get("MINIMAX_DEBUG") == "1"
+
+
+def _dbg(*args):
+    if MINIMAX_DEBUG:
+        print("[MINIMAX-DEBUG]", *args, flush=True)
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
@@ -498,6 +506,9 @@ class MiniMaxH3Model(nn.Module):
             sigma_a = time_shift_sigma(sigma_v, shift_v, shift_a)
             carry = (sigma_a / sigma_v).to(audio_src.dtype)
             x = [x[0], audio_src * carry]
+            _dbg(f"[dit] forward: timestep={timestep.flatten()[0].item():.2f} (sigma_v={sigma_v.item():.4f}), "
+                 f"carried audio scale={scale:.2f} (shift {shift_v}->{shift_a}: sigma_a={sigma_a.item():.4f}, "
+                 f"carry=sigma_a/sigma_v={carry.item():.4f}); undoing carry on audio stream")
 
         out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
             self._forward,
@@ -524,6 +535,8 @@ class MiniMaxH3Model(nn.Module):
         latent_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
         audio_t = audio_x.shape[-1]
         text_len = context.shape[1]
+        _dbg(f"[dit] _forward in: video_x={tuple(video_x.shape)} audio_x={tuple(audio_x.shape)} "
+             f"context={tuple(context.shape)} (dtype={context.dtype})")
         # extra_conds prebuilds the layout once per sampling run
         layout = payload.get("layout")
         if layout is None or layout.signature != (text_len, latent_t, lat_h, lat_w, audio_t):
@@ -567,6 +580,34 @@ class MiniMaxH3Model(nn.Module):
             else:
                 mod_segments.append((a, b, row_base + seg_tag[kind]))
 
+        _dbg(f"[dit] timesteps: sigma_v={sigma_v:.4f} -> t_v={t_v:.4f} (video/text), "
+             f"sigma_a={time_shift_sigma(sigma_v, shift_v, shift_a):.4f} -> t_a={t_a:.4f} (audio); "
+             f"unique_t={[round(t, 4) for t in unique_t]} -> adaLN rows={sorted(set(r for _, _, r in mod_segments))}")
+        if not getattr(layout, "_debug_printed", False):
+            layout._debug_printed = True
+            _dbg(f"[dit] packed layout signature={layout.signature}, seq_len={layout.seq_len}, "
+                 f"position grid [S,3] range t=[{layout.position_ids[:, 0].min():.1f}, {layout.position_ids[:, 0].max():.1f}], "
+                 f"h=[{layout.position_ids[:, 1].min():.1f}, {layout.position_ids[:, 1].max():.1f}], "
+                 f"w=[{layout.position_ids[:, 2].min():.1f}, {layout.position_ids[:, 2].max():.1f}]")
+            for a, b, kind in layout.segments:
+                if kind == "text" and text_tags is not None:
+                    # text span resolves into tag runs at forward time; report the run structure
+                    runs = []
+                    tags = text_tags.view(-1).tolist()
+                    rs = 0
+                    for i in range(1, b - a + 1):
+                        if i == b - a or tags[i] != tags[rs]:
+                            runs.append((a + rs, a + i, tags[rs]))
+                            rs = i
+                    _dbg(f"[dit]   segment text [{a}:{b}] ({b - a} rows) -> tag runs: "
+                         f"{[(s, e, t) for s, e, t in runs]}")
+                else:
+                    row_ = t_row[seg_t[kind]] * 3 + seg_tag[kind]
+                    _dbg(f"[dit]   segment {kind} [{a}:{b}] ({b - a} rows), modality tag={seg_tag[kind]}, "
+                         f"timestep={seg_t[kind]:.4f} -> adaLN row {row_}")
+            _dbg(f"[dit] img_update rows: {int(layout.img_update.sum())} video / {int((~layout.img_update).sum())} cond; "
+                 f"audio_update rows: {int(layout.audio_update.sum())} target / {int((~layout.audio_update).sum())} ref")
+
         # embed
         img_update = layout.img_update.to(device)
         audio_update = layout.audio_update.to(device)
@@ -588,6 +629,10 @@ class MiniMaxH3Model(nn.Module):
 
         video_embed = self.video_patch_proj(all_video_rows).to(dtype)
         audio_embed = self.audio_patch_proj(all_audio_rows).to(dtype)
+        _dbg(f"[dit] patchify: video_rows={tuple(video_rows.shape)} (patch {self.patch_size}, "
+             f"{latent_t}x{lat_h//2}x{lat_w//2} patches), audio_rows={tuple(audio_rows.shape)} (channel-major), "
+             f"cond_video_rows={'yes' if cond_video_rows is not None else 'no'}, "
+             f"cond_audio_rows={'yes' if cond_audio_rows is not None else 'no'}")
         text_states = context[0]
         if text_states.shape[-1] != self.hidden_size:
             text_states = self.token_refiner(self.condition_proj(text_states),
@@ -648,4 +693,7 @@ class MiniMaxH3Model(nn.Module):
         video_out = video_out[:, :, :orig_t, :orig_h, :orig_w]
         audio_out = unpack_audio(a)
 
+        _dbg(f"[dit] _forward out: velocity video={tuple(video_out.shape)} audio={tuple(audio_out.shape)} "
+             f"(video rows at [{video_seg[0]}:{video_seg[1]}], audio rows at [{audio_seg[0]}:{audio_seg[1]}]; "
+             f"both negated to flow velocity)")
         return [-video_out.to(video_x.dtype), -audio_out.to(audio_x.dtype)]
